@@ -37,7 +37,7 @@ import threading
 import time
 from email.message import EmailMessage
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 # Set on SIGTERM/SIGINT. Long loops check it so they can exit quickly.
 stop = threading.Event()
@@ -83,7 +83,8 @@ def clean_line(value, maxlen=300):
 
 
 # Names whose value is a secret, on command lines and in environments.
-SECRET_WORD = r"(?:password|passwd|pass|passphrase|secret|token|psk|api_?key|private_?key|auth_?key)"
+# "bypass" and "passthrough" aren't: masking them hid harmless lines of GL's scripts.
+SECRET_WORD = (r"(?:password|passwd|passphrase|(?<!\bby)(?<!_by)pass(?!through)|secret|token|psk|api_?key|private_?key|auth_?key)")
 # Every repetition is bounded: with an open-ended one, a crafted line can keep
 # the regex engine busy for minutes, and the monitor with it.
 CMD_SECRET_RE = re.compile(r"(?i)(?<![\w])((?:--?)?[\w.-]{0,64}%s)(\s+|=)(\"[^\"]*\"|'[^']*'|\S+)" % SECRET_WORD)

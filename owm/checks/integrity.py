@@ -105,6 +105,18 @@ def unified(old, new, name):
         "before/" + name.lstrip("/"), "now/" + name.lstrip("/"), n=2))
 
 
+def shorten(text, limit):
+    """
+    Cut a diff that's too long for an email, and say so: a line added at the
+    end of a script is exactly what would fall outside.
+    """
+    if len(text) <= limit:
+        return text
+    kept = text[:limit].rsplit("\n", 1)[0]
+    return "%s\n[cut here: %d more lines. The whole diff is in diff.txt, in the evidence]\n" % (
+        kept, text[len(kept) + 1:].count("\n"))
+
+
 def expand(patterns):
     """Expand globs (with recursive **). Existing paths only."""
     out = set()
@@ -154,7 +166,7 @@ class RomCheck(Check):
             diff = unified(old, new, path) if old is not None and new is not None else ""
             self.alert("critical", "File differs from the original firmware: %s" % path,
                        "Firmware (%s): %s\nNow: %s\n\n%s" % (
-                           ref, clean_line(want), clean_line(have or "missing"), redact_text(diff)[:4000]),
+                           ref, clean_line(want), clean_line(have or "missing"), shorten(redact_text(diff), 4000)),
                        files=[p for p in (path, (ref, "rom" + rel)) if have or p != path],
                        extra={"diff.txt": redact_text(diff)} if diff else None)
         # Tools the monitor itself refused to run (see Tools in core.py).
@@ -235,7 +247,7 @@ class FilesCheck(Check):
                 # The stored copy may predate the masking, so it's masked again.
                 d = unified(redact_text(self.snaps.get(p)), new, p)
                 extra["diff.txt"] = d
-                body += "\n\n" + d[:3000]
+                body += "\n\n" + shorten(d, 3000)
             self.alert(sev, "Persistence file %s: %s" % (what, p), body,
                        files=[] if match_any(p, secret) else [p], extra=extra)
             self._snap(p, secret)
@@ -300,7 +312,7 @@ class UciCheck(Check):
         for p in added + changed:
             old = redact_uci(self.snaps.get("uci:" + p) or "")
             diff = unified(old, texts[p], p)
-            body = diff[:4000] if diff else "Only the value of a secret option changed (key, password...)."
+            body = shorten(diff, 4000) if diff else "Only the value of a secret option changed (key, password...)."
             self.alert("high", "Config %s: %s" % ("added" if p in added else "modified", p),
                        body, extra={"diff.txt": diff or body})
             self.snaps.put("uci:" + p, texts[p])
@@ -427,12 +439,14 @@ class OverlayCheck(Check):
                     detail.append(self._diff(rom + p, self.opt("upper") + p, p))
         if diff:
             total = len(diff)
+            full = "\n".join(x for x in detail if x)
             if first_boot:
                 diff.append("(and %d first-boot scripts gone from /etc/uci-defaults, which is normal)" % first_boot)
             self.alert("medium", "%d firmware files had already been changed when the baseline was taken" % total,
                        "From now on these count as normal. Settings and upgraded packages show up here too, "
                        "but a program or a start-up script you haven't touched shouldn't.\n\n" +
-                       "\n".join(diff[:200]) + "\n\n" + "\n".join(x for x in detail if x)[:12000])
+                       "\n".join(diff[:200]) + "\n\n" + (full if self.ctx.scan else shorten(full, 12000)),
+                       extra={"diff.txt": full} if full else None)
 
     @staticmethod
     def _diff(ref, path, name):
@@ -444,4 +458,4 @@ class OverlayCheck(Check):
         if any(len(x) > TEXT_MAX or not is_text(x) or is_secret(name, x) for x in (old, new)):
             return ""
         return unified(redact_text(old.decode("utf-8", "replace")),
-                       redact_text(new.decode("utf-8", "replace")), name)[:3000]
+                       redact_text(new.decode("utf-8", "replace")), name)

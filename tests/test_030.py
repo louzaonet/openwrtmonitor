@@ -427,6 +427,24 @@ class TestOverlay(unittest.TestCase):
         self.assertNotIn("/bin/login", body)
         self.assertIn("1 first-boot scripts", body)
 
+    def test_a_cut_diff_says_so(self):
+        # Bug: diffs were cut without a word, and what gets added to a script goes at the end.
+        text = "+line\n" * 1000 + "+evil\n"
+        cut = integrity.shorten(text, 600)
+        self.assertIn("901 more lines", cut)
+        self.assertEqual(integrity.shorten("+x\n", 600), "+x\n")
+        write(self.up + "-rom/usr/bin/tool", "original\n", 0o755)
+        write(self.up + "/usr/bin/tool", "original\n" + "line\n" * 5000 + "evil\n", 0o755)
+        self.c.scan = True
+        self.chk.run()
+        self.assertIn("+evil", self.c.alerter.alerts[0][3])  # --scan shows it all
+
+    def test_bypass_is_not_a_password(self):
+        for line in ("NTS_BYPASS_FILE=abcdef", "passthrough=abcdef", "bypass=abcdef"):
+            self.assertEqual(integrity.redact_text(line), line)
+        for line in ("pass=abcdef", "MY_PASS=abcdef", "babypass=abcdef", "bypass_password=abcdef", "wifi_passphrase=abcdef"):
+            self.assertNotIn("abcdef", integrity.redact_text(line))
+
 
 class TestFirmwareNoise(unittest.TestCase):
     def test_allowed_only_as_what_it_is(self):
