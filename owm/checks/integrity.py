@@ -4,16 +4,18 @@ Filesystem integrity.
   rom      files that must be identical to the firmware copy in /rom.
            The older backdoor added lines to /etc/init.d/urandom_seed and
            /lib/upgrade/keep.d/netifd: this would have caught it on day one.
+           The November 2026 implant replaces /bin/netstat, so the tools
+           people use to look for an intruder are on the list too.
   files    persistence files (cron, init, rc.local, SSH keys,
            sysupgrade.conf, keep.d...). Hash baseline, diff as evidence.
-  users    users added or removed, extra UID 0, shell and password changes.
   uci      /etc/config/*. Diff with secrets masked.
   overlay  everything changed on top of the firmware ends up in
            /overlay/upper. New or changed files in executable areas. GL's
            firmware already writes there, hence the baseline.
 
 To show a diff we need the previous version: a copy (redacted if it holds
-secrets) is kept in snapshot_dir, written only when it changes.
+secrets) is kept in snapshot_dir, written only when it changes. Files that
+are a secret in themselves, such as private keys, are never copied.
 """
 
 import difflib
@@ -23,18 +25,37 @@ import os
 import re
 
 from . import Check
-from ..core import HashCache, clean_line, log, match_any, read_bytes, read_text
+from ..core import (SECRET_WORD, URL_SECRET_RE, HashCache, clean_line, is_secret, log,
+                    match_any, read_bytes, read_text, tools)
 
 TEXT_MAX = 64 << 10  # larger files aren't copied for diffing
 
-# UCI options whose values must never show up in logs, diffs or email.
+# UCI options whose values must never show up in logs, diffs or email. A
+# quoted value can go on for several lines (certificates, keys), so the match
+# runs up to the closing quote, not to the end of the line.
 SECRET_OPT_RE = re.compile(
-    r"^(\s*(?:option|list)\s+['\"]?[\w.-]*(?:key|pass|secret|token|psk|pin|auth|cred)[\w.-]*['\"]?\s+).*$",
+    r"^([ \t]*(?:option|list)[ \t]+['\"]?[\w.-]{0,64}(?:key|pass|secret|token|psk|pin|auth|cred)[\w.-]{0,64}['\"]?[ \t]+)"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\n]*)[^\n]*",
     re.IGNORECASE | re.MULTILINE)
+PEM_RE = re.compile(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----.*?(?:-----END \1-----|\Z)", re.DOTALL)
+# password = something, in scripts and in configuration files that aren't UCI
+ASSIGN_RE = re.compile(r"(?i)^([^#]*?\b[\w.-]{0,64}%s[\w.-]{0,64}[\"']?[ \t]{0,64}[:=][ \t]{0,64})([\"']?)[^\s\"']{3,}\2" % SECRET_WORD)
+WORD_RE = re.compile("(?i)" + SECRET_WORD)
+LONG_LINE = 2000
 
 
 def redact_uci(text):
-    return SECRET_OPT_RE.sub(r"\1'***'", text)
+    text = PEM_RE.sub(r"[\1 ***]", SECRET_OPT_RE.sub(r"\1'***'", text))
+    return URL_SECRET_RE.sub(r"\1***@", text)
+
+
+def redact_text(text):
+    out = []
+    for line in PEM_RE.sub(r"[\1 ***]", text or "").splitlines(True):
+        if WORD_RE.search(line):
+            line = ASSIGN_RE.sub(r"\1***", line) if len(line) < LONG_LINE else "[long line withheld]\n"
+        out.append(line)
+    return URL_SECRET_RE.sub(r"\1***@", "".join(out))
 
 
 def is_text(data):
@@ -49,7 +70,7 @@ class Snapshots:
         self.dry = ctx.scan  # --scan writes nothing to disk
 
     def _path(self, key):
-        return os.path.join(self.dir, hashlib.sha256(key.encode()).hexdigest()[:32])
+        return os.path.join(self.dir, hashlib.sha256(os.fsencode(key)).hexdigest()[:32])
 
     def get(self, key):
         try:
@@ -62,8 +83,10 @@ class Snapshots:
             return
         try:
             os.makedirs(self.dir, mode=0o700, exist_ok=True)
-            with open(self._path(key), "w", encoding="utf-8") as f:
+            tmp = self._path(key) + ".new"
+            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
                 f.write(text)
+            os.replace(tmp, self._path(key))
         except OSError as e:
             log("snapshot %s: %s" % (key, e))
 
@@ -97,8 +120,23 @@ class RomCheck(Check):
     defaults = {
         "rom_dir": "/rom",
         "root": "",  # prefix for the live system (tests only)
-        "must_match": "/etc/init.d/urandom_seed /lib/upgrade/keep.d/netifd",
+        "must_match": "/etc/init.d/urandom_seed /lib/upgrade/keep.d/netifd "
+                      "/bin/busybox /bin/netstat /bin/ps /bin/login /bin/ash /bin/sh /usr/bin/top "
+                      "/usr/bin/lsof /sbin/procd /sbin/init /sbin/logd /sbin/logread /usr/sbin/logread "
+                      "/usr/sbin/dropbear /usr/sbin/crond /usr/bin/lua",
     }
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.cache = HashCache()
+
+    @staticmethod
+    def _text(path):
+        try:
+            data = read_bytes(path, TEXT_MAX)
+        except OSError:
+            return None
+        return data.decode("utf-8", "replace") if is_text(data) else None
 
     def run(self):
         rom = self.opt("rom_dir")
@@ -106,24 +144,26 @@ class RomCheck(Check):
             return
         for rel in self.opt_list("must_match"):
             ref, path = rom + rel, self.opt("root") + rel
-            if not os.path.exists(ref):
+            want, have = self.cache.entry(ref), self.cache.entry(path)
+            if want is None or want == have:
+                self._seen = {k for k in self._seen if k[0] != path}
                 continue
-            try:
-                same = read_bytes(ref, 4 << 20) == read_bytes(path, 4 << 20, follow=False)
-            except OSError:
-                same = False
-            if same:
-                self._seen.discard(path)
+            if not self.once((path, have)):
                 continue
-            if not self.once(path):
-                continue
-            try:
-                diff = unified(read_text(ref), read_text(path), path)
-            except OSError:
-                diff = "(missing or unreadable)"
+            old, new = self._text(ref), self._text(path)
+            diff = unified(old, new, path) if old is not None and new is not None else ""
             self.alert("critical", "File differs from the original firmware: %s" % path,
-                       "The file doesn't match its copy in %s.\n\n%s" % (rom, diff[:4000]),
-                       files=[path, (ref, "rom" + path)], extra={"diff.txt": diff})
+                       "Firmware (%s): %s\nNow: %s\n\n%s" % (
+                           ref, clean_line(want), clean_line(have or "missing"), redact_text(diff)[:4000]),
+                       files=[p for p in (path, (ref, "rom" + rel)) if have or p != path],
+                       extra={"diff.txt": redact_text(diff)} if diff else None)
+        # Tools the monitor itself refused to run (see Tools in core.py).
+        for path, why in sorted(tools.tampered.items()):
+            if self.once((path, "tool")):
+                self.alert("critical", "Replaced system tool: %s" % path,
+                           "%s. The monitor used the firmware copy instead. Don't run it by hand: a replaced "
+                           "tool can start the malware again.\nIf you upgraded that package yourself, add it "
+                           "to trusted_tools in [general]." % clean_line(why), files=[path])
 
 
 class FilesCheck(Check):
@@ -132,15 +172,29 @@ class FilesCheck(Check):
     default_interval = 120
     defaults = {
         "watch": " ".join([
-            "/etc/rc.local", "/etc/profile", "/etc/shells", "/etc/hosts",
+            # Start-up
+            "/etc/rc.local", "/etc/inittab", "/etc/preinit", "/lib/preinit/*",
+            "/etc/init.d/*", "/etc/rc.d/*", "/etc/uci-defaults/*", "/etc/rc.button/*",
+            "/etc/modules.d/*", "/etc/modules-boot.d/*", "/etc/sysctl.conf", "/etc/sysctl.d/*",
+            # Things that run on an event: an interface up, a new lease, a login
+            "/etc/hotplug.d/**", "/etc/hotplug.json", "/etc/udhcpc.user", "/etc/udhcpc.user.d/*",
+            "/etc/firewall.user", "/etc/firewall.d/**", "/usr/share/nftables.d/**",
+            "/etc/ppp/ip-up*", "/etc/ppp/ip-up.d/*", "/etc/ppp/ip-down.d/*", "/etc/ppp/options*",
+            "/etc/openvpn/scripts/*", "/etc/openvpn.user", "/etc/mwan3.user",
+            "/etc/profile", "/etc/profile.d/*", "/etc/shinit", "/root/.profile", "/root/.ashrc",
+            "/etc/shells", "/etc/crontabs/*", "/tmp/gl_crontabs/**",
+            # Remote access
+            "/etc/dropbear/*", "/root/.ssh/*", "/etc/ssh/*", "/etc/rtty_conf",
+            # Surviving an upgrade, and where packages come from
             "/etc/sysupgrade.conf", "/lib/upgrade/keep.d/*",
-            "/etc/crontabs/*", "/tmp/gl_crontabs/**",
-            "/etc/dropbear/*", "/root/.ssh/*",
-            "/etc/init.d/*", "/etc/rc.d/*", "/etc/hotplug.d/**",
-            "/etc/uci-defaults/*", "/etc/nginx/**",
+            "/etc/opkg.conf", "/etc/opkg/*.conf", "/etc/opkg/keys/*",
+            # Names, web server
+            "/etc/hosts", "/etc/dnsmasq.conf", "/etc/dnsmasq.d/*", "/etc/dnsproxy/*",
+            "/etc/nginx/**", "/etc/uhttpd.*",
         ]),
-        # Hash is watched, content is never copied.
-        "secret": "/etc/dropbear/*host_key* /root/.ssh/id_*",
+        # Hash is watched, content is never copied. Private keys and password
+        # files are recognized on their own; this is for anything else.
+        "secret": "/etc/dropbear/*host_key* /root/.ssh/id_* /etc/uhttpd.key",
         "ignore": "",
     }
 
@@ -156,102 +210,57 @@ class FilesCheck(Check):
             if match_any(p, ignore):
                 continue
             e = self.cache.entry(p)
-            if e and e != "d":
-                current[p] = e
-        diff = self.baseline("hashes", current)
+            if not e or e == "d":
+                continue
+            current[p] = e
+            if e.startswith("l:"):
+                # For a link, the link itself never changes: watch where it goes.
+                real = os.path.realpath(p)
+                if os.path.isfile(real) and not match_any(real, ignore):
+                    current[real] = self.cache.entry(real) or "?"
+        diff = self.baseline("hashes", current, scope=[self.opt_list("watch"), ignore])
+        for p in current if diff is None else self.learned:
+            self._snap(p, secret)
         if diff is None:
-            for p in current:
-                self._snap(p, secret)
             return
         added, removed, changed = diff
         for p in added + changed:
             what = "new" if p in added else "modified"
-            sev = "critical" if re.search(r"crontab|authorized_keys|rc\.local|keep\.d|sysupgrade|init\.d|rc\.d", p) else "high"
-            extra, body = {}, "File %s: %s\nFingerprint: %s" % (what, p, current[p])
-            if not match_any(p, secret):
-                new = self._read(p)
-                if new is not None:
-                    d = unified(self.snaps.get(p), new, p)
-                    extra["diff.txt"] = d
-                    body += "\n\n" + d[:3000]
+            sev = "critical" if re.search(
+                r"crontab|authorized_keys|rc\.local|keep\.d|sysupgrade|init\.d|rc\.d|inittab|preinit"
+                r"|udhcpc\.user|firewall\.user|/opkg", p) else "high"
+            extra, body = {}, "File %s: %s\nFingerprint: %s" % (what, clean_line(p), clean_line(current[p]))
+            new = self._read(p, secret)
+            if new is not None:
+                # The stored copy may predate the masking, so it's masked again.
+                d = unified(redact_text(self.snaps.get(p)), new, p)
+                extra["diff.txt"] = d
+                body += "\n\n" + d[:3000]
             self.alert(sev, "Persistence file %s: %s" % (what, p), body,
                        files=[] if match_any(p, secret) else [p], extra=extra)
             self._snap(p, secret)
         for p in removed:
-            self.alert("high", "Watched file deleted: %s" % p, "No longer exists: %s" % p)
+            self.alert("high", "Watched file deleted: %s" % p, "No longer exists: %s" % clean_line(p))
             self.snaps.drop(p)
 
-    def _read(self, p):
+    def _read(self, p, secret):
+        """Text to show in a diff, with passwords masked, or None if it can't be shown."""
+        if match_any(p, secret):
+            return None
         try:
             data = read_bytes(p, TEXT_MAX + 1, follow=False)
         except OSError:
             return None
-        if len(data) > TEXT_MAX or not is_text(data):
+        if len(data) > TEXT_MAX or not is_text(data) or is_secret(p, data):
             return None
-        return data.decode("utf-8", "replace")
+        return redact_text(data.decode("utf-8", "replace"))
 
     def _snap(self, p, secret):
-        if match_any(p, secret):
-            return
-        t = self._read(p)
+        t = self._read(p, secret)
         if t is not None:
             self.snaps.put(p, t)
-
-
-class UsersCheck(Check):
-    name = "users"
-    desc = "users, groups, UID 0 and passwords"
-    default_interval = 60
-    defaults = {"passwd": "/etc/passwd", "group": "/etc/group", "shadow": "/etc/shadow"}
-
-    @staticmethod
-    def parse(text, n):
-        out = {}
-        for line in text.splitlines():
-            f = line.split(":")
-            if len(f) >= n and f[0]:
-                out[clean_line(f[0], 64)] = f
-        return out
-
-    def run(self):
-        try:
-            pw = self.parse(read_text(self.opt("passwd")), 7)
-            gr = self.parse(read_text(self.opt("group")), 4)
-        except OSError:
-            return
-        # UID 0 other than root: absolute, always alerts.
-        for u, f in pw.items():
-            if f[2] == "0" and u != "root" and self.once(("uid0", u)):
-                self.alert("critical", "User with UID 0 other than root: %s" % u,
-                           "Line: %s" % clean_line(":".join(f)), files=[self.opt("passwd")])
-        users = {u: "%s:%s:%s" % (f[2], f[5], f[6]) for u, f in pw.items()}  # uid:home:shell
-        d = self.baseline("passwd", users)
-        if d:
-            added, removed, changed = d
-            for u in added:
-                self.alert("critical", "New user: %s" % u, "uid:home:shell = %s" % users[u],
-                           files=[self.opt("passwd")])
-            for u in removed:
-                self.alert("high", "User deleted: %s" % u, "")
-            for u in changed:
-                self.alert("high", "User modified: %s" % u, "uid:home:shell = %s" % users[u],
-                           files=[self.opt("passwd")])
-        groups = {g: "%s:%s" % (f[2], f[3]) for g, f in gr.items()}  # gid:members
-        d = self.baseline("group", groups)
-        if d and (d[0] or d[2]):
-            self.alert("high", "Groups changed", "New: %s\nModified: %s" % (
-                ", ".join(d[0]) or "-", ", ".join("%s=%s" % (g, groups[g]) for g in d[2]) or "-"),
-                files=[self.opt("group")])
-        # Passwords: only a hash of the field is stored, never the field itself.
-        try:
-            sh = self.parse(read_text(self.opt("shadow")), 2)
-        except OSError:
-            return
-        pwd = {u: hashlib.sha256(f[1].encode()).hexdigest()[:16] for u, f in sh.items()}
-        d = self.baseline("shadow", pwd)
-        if d and d[2]:
-            self.alert("high", "Password changed: %s" % ", ".join(d[2]),
-                       "Password hash changed for: %s" % ", ".join(d[2]))
+        else:
+            self.snaps.drop(p)  # versions before 0.3.0 could have copied a private key
 
 
 class UciCheck(Check):
@@ -280,16 +289,16 @@ class UciCheck(Check):
                 raw = read_text(p, 4 << 20)
             except OSError:
                 continue
-            current[p] = hashlib.sha256(raw.encode()).hexdigest()
+            current[p] = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
             texts[p] = redact_uci(raw)
-        d = self.baseline("hashes", current)
+        d = self.baseline("hashes", current, scope=[base, ignore])
+        for p in texts if d is None else self.learned:
+            self.snaps.put("uci:" + p, texts[p])
         if d is None:
-            for p, t in texts.items():
-                self.snaps.put("uci:" + p, t)
             return
         added, removed, changed = d
         for p in added + changed:
-            old = self.snaps.get("uci:" + p)
+            old = redact_uci(self.snaps.get("uci:" + p) or "")
             diff = unified(old, texts[p], p)
             body = diff[:4000] if diff else "Only the value of a secret option changed (key, password...)."
             self.alert("high", "Config %s: %s" % ("added" if p in added else "modified", p),
@@ -309,10 +318,14 @@ class OverlayCheck(Check):
         # Executable or boot areas, relative to upper.
         "areas": "bin sbin lib usr www etc/init.d etc/rc.d etc/hotplug.d etc/uci-defaults "
                  "etc/rc.local etc/profile etc/crontabs etc/sysupgrade.conf root",
-        # The monitor's own data and known noise.
-        "ignore": "*/root/openwrtmonitor* */root/arpmonitor.db* */__pycache__/* *.pyc "
-                  "*/root/.ash_history */root/.viminfo */root/.lesshst",
+        # The monitor's own data and known noise, relative to upper. Exact on
+        # purpose: anything ignored here is a place to hide in. *.pyc isn't
+        # listed because Python runs it: OpenWrt ships its library that way.
+        "ignore": "/root/openwrtmonitor/openwrtmonitor.db* /root/openwrtmonitor/evidence/*.tar* "
+                  "/root/openwrtmonitor/snap/* /root/arpmonitor.db* "
+                  "/root/.ash_history /root/.viminfo /root/.lesshst",
         "max_entries": "50000",
+        "rom_dir": "/rom",
     }
 
     def __init__(self, ctx):
@@ -325,7 +338,7 @@ class OverlayCheck(Check):
             return
         ignore = self.opt_list("ignore")
         budget = self.opt_int("max_entries")
-        current = {}
+        current, seen = {}, 0
         for area in self.opt_list("areas"):
             top = os.path.join(upper, area)
             if os.path.isfile(top) or os.path.islink(top):
@@ -339,29 +352,70 @@ class OverlayCheck(Check):
                         break
             else:
                 continue
+            seen += len(paths)
+            if seen > budget:
+                # Stopping halfway would make the baseline change on its own,
+                # and saying nothing would make this a way to hide files.
+                if self.once("budget"):
+                    self.alert("high", "Too many files in the overlay: not checked",
+                               "Over %d files. Raise max_entries in [overlay] if that's normal here." % budget)
+                return
             for p in paths:
-                if match_any(p, ignore):
+                rel = p[len(upper):] or "/"
+                if match_any(rel, ignore) or match_any(p, ignore):
                     continue
                 e = self.cache.entry(p)
                 if e:
-                    current[p[len(upper):] or "/"] = e
-        d = self.baseline("entries", current)
-        if not d:
+                    current[rel] = e
+        d = self.baseline("entries", current, scope=[self.opt_list("areas"), ignore])
+        if d is None:
+            self.report_changed(current)
             return
         added, removed, changed = d
+
+        def severity(p):
+            serious = current[p] == "w" or current[p].endswith("+suid") or re.match(
+                r"^/(s?bin|usr/s?bin|etc/init\.d|etc/rc\.d|lib/(preinit|upgrade|netifd))/", p)
+            return "critical" if serious else "high"
+
         items = [("new", p) for p in added] + [("modified", p) for p in changed]
-        # Lots of changes at once (package upgrade): a single alert.
+        items.sort(key=lambda x: severity(x[1]) != "critical")  # the serious ones first
+        # Lots of changes at once (package upgrade): a single alert, as serious
+        # as the worst of them. Twenty junk files mustn't dilute a new /bin/x.
         if len(items) > 20:
-            self.alert("high", "Overlay: %d new or changed files" % len(items),
-                       "\n".join("%s %s" % x for x in items[:200]),
-                       files=[upper + p for _, p in items[:10]])
+            listing = ["%s %s" % (what, clean_line(p)) for what, p in items]
+            self.alert(severity(items[0][1]), "Overlay: %d new or changed files" % len(items),
+                       "\n".join(listing[:150]), files=[upper + p for _, p in items[:10]],
+                       extra={"list.txt": "\n".join("%s %s" % (x, current[p[1]]) for x, p in
+                                                     zip(listing, items)) + "\n"})
             return
         for what, p in items:
             e = current[p]
-            sev = "critical" if e == "w" or re.match(r"^/(s?bin|usr/s?bin|etc/init\.d|etc/rc\.d)/", p) else "high"
             title = ("Firmware file deleted (whiteout): %s" % p) if e == "w" else \
                     ("Overlay: %s file %s" % (what, p))
-            self.alert(sev, title, "Path: %s\nFingerprint: %s" % (p, e),
-                       files=[upper + p] if e.startswith("f:") else [])
+            self.alert(severity(p), title, "Path: %s\nFingerprint: %s%s" % (
+                clean_line(p), clean_line(e), "\nIt runs with its owner's privileges (setuid)."
+                if e.endswith("+suid") else ""), files=[upper + p] if e.startswith("f:") else [])
         for p in removed:
             log("overlay: gone %s" % p)
+
+    def report_changed(self, current):
+        """
+        First run: a baseline taken on a router that's already compromised
+        learns the intruder as normal. What can be checked at that point is
+        the firmware itself, so list the original programs and scripts that
+        no longer match /rom and let a person decide.
+        """
+        rom = self.opt("rom_dir")
+        if not os.path.isdir(rom):
+            return
+        diff = []
+        for p, e in sorted(current.items()):
+            ref = self.cache.entry(rom + p)
+            if ref and ref != "d" and ref != e and re.match(r"^/(s?bin|usr|lib|www|etc)/", p):
+                diff.append("%s %s" % ("deleted" if e == "w" else "changed", clean_line(p)))
+        if diff:
+            self.alert("medium", "%d firmware files had already been changed when the baseline was taken" % len(diff),
+                       "From now on these count as normal. Settings and upgraded packages show up here too, "
+                       "but a program or a start-up script you haven't touched shouldn't.\n\n" +
+                       "\n".join(diff[:200]))

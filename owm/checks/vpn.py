@@ -94,7 +94,14 @@ class WireguardCheck(Check):
             elif up and prev[1] != ep and ep != "(none)":
                 self.alert("medium", "WireGuard endpoint changed: %s now %s" % (lab, ep),
                            "Before: %s\nNow: %s" % (prev[1], ep))
-        d = self.baseline("peers", known)
+        # An interface that's down takes its peers with it. Keep them as they
+        # were: otherwise every restart of the VPN would report them all as
+        # removed and then as new.
+        present = {iface for iface, _ in peers}
+        for k, allowed in self.state.get("wireguard.peers", {}).items():
+            if k.split(":", 1)[0] not in present:
+                known.setdefault(k, allowed)
+        d = self.baseline("peers", known, scope=ignore)
         if d:
             for k in d[0]:
                 self.alert("high", "New WireGuard peer: %s" % k[:60],

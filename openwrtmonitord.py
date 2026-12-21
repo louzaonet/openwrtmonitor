@@ -16,23 +16,29 @@ Each check runs on its own interval. A 5 s loop decides which one is due.
 Alerts from one cycle go out in a single email.
 """
 
-import argparse
-import configparser
-import os
-import signal
 import sys
-import time
-import traceback
+
+# Before any import of ours: compiled copies would be written to the eMMC, and
+# they'd be one more place where someone could leave altered code.
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import configparser  # noqa: E402
+import os  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+import traceback  # noqa: E402
 
 # The owm package is installed in /usr/lib/openwrtmonitor.
 for p in (os.path.dirname(os.path.abspath(__file__)), "/usr/lib/openwrtmonitor"):
     if os.path.isdir(os.path.join(p, "owm")) and p not in sys.path:
         sys.path.insert(0, p)
 
-from owm.core import VERSION, Alerter, Config, State, log, stop  # noqa: E402
+from owm.core import VERSION, Alerter, Config, State, log, stop, tools  # noqa: E402
 from owm.checks import all_checks  # noqa: E402
 
 TICK = 5
+LOCK = "/var/run/openwrtmonitor.lock"  # tmpfs
 
 
 class Ctx:
@@ -52,15 +58,44 @@ def build_checks(ctx):
             checks.append(cls(ctx))
         except Exception as e:
             log("couldn't start %s: %s" % (cls.name, e))
+            ctx.alerter.alert("system", "high", "The '%s' check couldn't start" % cls.name,
+                              "Nothing is watching that right now.\n%s" % traceback.format_exc(limit=3),
+                              evidence=False)
     return checks
 
 
 def run_check(c):
-    """A failing check is logged and doesn't affect the others."""
+    """
+    A failing check doesn't affect the others. The first failure is mailed: a
+    check that fails on every pass is a blind spot, and nobody reads syslog.
+    """
     try:
         c.run()
     except Exception:
-        log("error in %s:\n%s" % (c.name, traceback.format_exc(limit=5)))
+        err = traceback.format_exc(limit=5)
+        log("error in %s:\n%s" % (c.name, err))
+        if not getattr(c, "reported", False):
+            c.reported = True
+            c.ctx.alerter.alert("system", "medium", "The '%s' check is failing" % c.name,
+                                "It may not be seeing what it should.\n%s" % err, evidence=False)
+
+
+def only_one():
+    """
+    Lock so two daemons don't share the database and the baseline. Returns
+    the open file (it must stay referenced), or None if there's one already.
+    """
+    try:
+        import fcntl
+        fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except (ImportError, OSError):
+        return True  # no way to lock here: better to run than not to
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 
 def main():
@@ -79,9 +114,11 @@ def main():
 
     try:
         cfg = Config(args.config if os.path.exists(args.config) else None)
-    except configparser.Error as e:
+    except (configparser.Error, OSError, UnicodeDecodeError) as e:
         print("error in %s: %s" % (args.config, e), file=sys.stderr)
         return 2
+    os.umask(0o077)
+    tools.trusted = set(cfg.getlist("general", "trusted_tools"))
     mail_to = cfg.get("general", "mail_to").strip()
     if not args.scan and mail_to in ("", "you@example.com"):
         print("set mail_to in [general] of %s" % args.config, file=sys.stderr)
@@ -98,14 +135,25 @@ def main():
         print("--scan finished")
         return 0
 
-    db = cfg.get("general", "db", "/root/openwrtmonitor/openwrtmonitor.db")
-    os.makedirs(os.path.dirname(db), mode=0o700, exist_ok=True)
-    state = State(db)
-    alerter = Alerter(cfg, state)
-
     if args.test_mail:
-        ok = alerter.send_now("test email", "If you're reading this, msmtp works.")
+        ok = Alerter(cfg, State(":memory:")).send_now("test email", "If you're reading this, msmtp works.")
+        print("sent to %s" % mail_to if ok else "couldn't send it: see the message above")
         return 0 if ok else 1
+
+    lock = only_one()
+    if lock is None:
+        print("openwrtmonitord is already running", file=sys.stderr)
+        return 1
+    db = cfg.get("general", "db", "/root/openwrtmonitor/openwrtmonitor.db")
+    try:
+        os.makedirs(os.path.dirname(db), mode=0o700, exist_ok=True)
+        state = State(db)
+    except Exception as e:
+        # Read-only or full disk. Watching without memory beats not watching.
+        log("can't open %s: %s. Carrying on in memory" % (db, e))
+        state = State(":memory:")
+        state.broken = str(e)
+    alerter = Alerter(cfg, state)
 
     def on_signal(signum, _frame):
         stop.set()

@@ -31,6 +31,7 @@ class Check:
         self.state = ctx.state
         self.interval = max(5, self.cfg.getint(self.name, "interval", self.default_interval))
         self._seen = set()  # in-memory dedup for absolute detections
+        self.learned = []   # what the last baseline() learned without alerting
 
     # Access to this check's own config section, with its defaults.
     def opt(self, key):
@@ -63,14 +64,22 @@ class Check:
         self._seen.add(key)
         return True
 
-    def baseline(self, key, current):
+    def baseline(self, key, current, scope=None):
         """
         Compare 'current' (a dict) with the stored baseline.
         First time: store it and return None (silent learning).
         After that: return (added, removed, changed) as lists of keys and
         store the new snapshot.
+
+        scope: whatever decides what gets watched (patterns, ignore lists).
+        When it changes, after an upgrade or an edit of the configuration,
+        what appears or disappears is down to that, so it's learned and
+        listed in a single notice instead of alerting on each item. Items
+        that were already watched and changed still alert.
         """
         k = "%s.%s" % (self.name, key)
+        self.learned = []
+        new_scope = scope is not None and self.state.set(k + ".scope", scope)
         if not self.state.has(k):
             self.state.set(k, current)
             log("%s: baseline learned (%d items)" % (self.name, len(current)))
@@ -81,6 +90,15 @@ class Check:
         changed = sorted(x for x in set(current) & set(old) if current[x] != old[x])
         if added or removed or changed:
             self.state.set(k, current)
+        if new_scope and (added or removed):
+            self.learned = added
+            self.alert("info", "%s: what's watched has changed" % self.name,
+                       "The configuration or the version of the monitor changed, so these were learned "
+                       "without checking them. Have a look if you didn't expect it.\n\nNow watched (%d):\n%s"
+                       "\n\nNo longer watched (%d):\n%s" % (
+                           len(added), "\n".join(clean_line(x) for x in added[:100]) or "-",
+                           len(removed), "\n".join(clean_line(x) for x in removed[:100]) or "-"))
+            added, removed = [], []
         return added, removed, changed
 
     def grow(self, key, items):
@@ -104,7 +122,10 @@ class Check:
             # on day one legit binaries and ports show up that are only used
             # now and then (firmware cron jobs, on-demand kernel modules...).
             learn = self.opt_int("learn_hours") * 3600
-            if learn and time.time() - self.state.get(k + ".since", 0) < learn:
+            age = time.time() - self.state.get(k + ".since", 0)
+            # A negative age means the clock was ahead when learning started.
+            # Taking that as "still learning" would mean learning forever.
+            if learn and 0 <= age < learn:
                 log("%s: learning %s" % (self.name, ", ".join(new)[:300]))
                 return []
         return new
@@ -118,14 +139,15 @@ class Check:
 
 def all_checks():
     """Check classes, in the order they run."""
-    from . import arp, tmpfs, integrity, ioc, procs, net, firewall, vpn, logs, system
+    from . import (arp, dns, firewall, integrity, ioc, logs, mounts, net, procs, remote,
+                   system, tmpfs, users, vpn)
     return [
-        ioc.IocCheck, procs.ProcsCheck, tmpfs.TmpfsCheck,
-        integrity.RomCheck, integrity.FilesCheck, integrity.UsersCheck,
-        integrity.UciCheck, integrity.OverlayCheck,
-        net.ListenCheck, net.ConntrackCheck, firewall.FirewallCheck,
-        vpn.WireguardCheck, vpn.OpenvpnCheck, logs.LogsCheck,
-        arp.ArpCheck, system.SystemCheck,
+        system.SystemCheck, ioc.IocCheck, procs.ProcsCheck, tmpfs.TmpfsCheck,
+        integrity.RomCheck, integrity.FilesCheck, users.UsersCheck,
+        integrity.UciCheck, integrity.OverlayCheck, mounts.MountsCheck,
+        remote.RemoteCheck, net.ListenCheck, net.OutboundCheck, net.ConntrackCheck,
+        firewall.FirewallCheck, dns.DnsCheck,
+        vpn.WireguardCheck, vpn.OpenvpnCheck, logs.LogsCheck, arp.ArpCheck,
     ]
 
 

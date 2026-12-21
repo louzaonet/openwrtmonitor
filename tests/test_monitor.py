@@ -4,12 +4,16 @@ openwrtmonitor tests that don't need a router.
 
     python3 -m unittest discover -s tests -v
 
-Each test covers a specific bug found in earlier reviews.
+Each test covers a specific bug found in a review. What was added in 0.3.0 is
+in test_030.py.
 """
 
 import os
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True
+
 import tempfile
 import threading
 import time
@@ -297,7 +301,7 @@ class TestMailBackoff(unittest.TestCase):
                 al.flush()
             with open(calls) as f:
                 self.assertEqual(len(f.read().split()), 1)
-            self.assertGreater(al._retry_at, time.time())
+            self.assertGreater(al._retry_at, time.monotonic())
         finally:
             os.environ["PATH"] = old
 

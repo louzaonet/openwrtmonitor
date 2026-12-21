@@ -9,6 +9,10 @@ Sources, both in RAM:
     gets sanitized).
 
 Only writes to the database on a new MAC or an IP change.
+
+Anyone on the LAN can make up as many MAC addresses as they like, so there
+are limits: many new ones at once make a single alert, and past MAX_HOSTS
+they're no longer stored.
 """
 
 import os
@@ -19,6 +23,9 @@ import time
 from . import Check
 from ..core import (clean_host, clean_iface, clean_ip, clean_mac, log, now_str,
                     read_text, run)
+
+BURST = 10          # more new devices than this in one pass make a single alert
+MAX_HOSTS = 5000
 
 LINE_RE = re.compile(r"(?P<ip>\d{1,3}(?:\.\d{1,3}){3}).*?"
                      r"(?P<mac>(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})")
@@ -116,24 +123,34 @@ class ArpCheck(Check):
 
     def run(self):
         seen = self.collect()
-        now = now_str()
+        now, new = now_str(), []
         for mac, (ip, iface, host) in seen.items():
             if mac not in self.known:
+                if len(self.known) >= MAX_HOSTS:
+                    if self.once("full"):
+                        self.alert("high", "Over %d devices seen: no longer tracking new ones" % MAX_HOSTS,
+                                   "Someone may be making up MAC addresses on the network.")
+                    break
                 self.state.execute(
-                    "INSERT INTO hosts (mac, ip, iface, hostname, first_seen, last_seen, notified)"
+                    "INSERT OR IGNORE INTO hosts (mac, ip, iface, hostname, first_seen, last_seen, notified)"
                     " VALUES (?,?,?,?,?,?,1)", (mac, ip, iface, host, now, now))
                 self.known[mac] = ip
-                if not self.learning:
-                    self.alert("medium", "New device on the network: %s%s" % (
-                        mac, " (%s)" % host if host else ""),
-                        "MAC: %s\nIP: %s\nHostname: %s\nInterface: %s" % (
-                            mac, ip, host or "(unknown)", iface))
+                new.append((mac, ip, host, iface))
             elif self.known[mac] != ip:
                 self.state.execute(
                     "UPDATE hosts SET ip = ?, iface = ?, last_seen = ?,"
                     " hostname = CASE WHEN ? <> '' THEN ? ELSE hostname END WHERE mac = ?",
                     (ip, iface, now, host, host, mac))
                 self.known[mac] = ip
+        if not self.learning and len(new) > BURST:
+            self.alert("high", "%d new devices at once on the network" % len(new),
+                       "Could be someone making up MAC addresses.\n\n" +
+                       "\n".join("%s  %s  %s  %s" % (m, i, h or "-", f) for m, i, h, f in new[:100]))
+        elif not self.learning:
+            for mac, ip, host, iface in new:
+                self.alert("medium", "New device on the network: %s%s" % (mac, " (%s)" % host if host else ""),
+                           "MAC: %s\nIP: %s\nHostname: %s\nInterface: %s" % (
+                               mac, ip, host or "(unknown)", iface))
         if seen and self.learning:
             log("arp: baseline learned (%d hosts)" % len(seen))
             self.learning = False
