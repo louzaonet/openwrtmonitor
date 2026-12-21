@@ -1,0 +1,132 @@
+"""
+Common base for the checks, plus the registry.
+
+Each check is a class with:
+  name              its section in the config file
+  default_interval  seconds between runs
+  defaults          dict with the defaults for its section
+  run()             one pass; raises alerts with self.alert()
+
+Two kinds of detection:
+  - absolute: something that should never be there (a process in /tmp, a
+    known IoC). Always alerts, with in-memory deduplication.
+  - baseline: learn what's there the first time, then alert on changes.
+    The baseline goes to the database and is only rewritten when it changes.
+"""
+
+import time
+
+from ..core import log, clean_line
+
+
+class Check:
+    name = "check"
+    desc = ""
+    default_interval = 60
+    defaults = {}
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.cfg = ctx.cfg
+        self.state = ctx.state
+        self.interval = max(5, self.cfg.getint(self.name, "interval", self.default_interval))
+        self._seen = set()  # in-memory dedup for absolute detections
+
+    # Access to this check's own config section, with its defaults.
+    def opt(self, key):
+        return self.cfg.get(self.name, key, self.defaults.get(key, ""))
+
+    def opt_list(self, key):
+        d = self.defaults.get(key, "")
+        return self.cfg.getlist(self.name, key, d.split() if isinstance(d, str) else d)
+
+    def opt_lines(self, key):
+        d = self.defaults.get(key, "")
+        return self.cfg.getlines(self.name, key, d.splitlines() if isinstance(d, str) else d)
+
+    def opt_int(self, key):
+        return self.cfg.getint(self.name, key, int(self.defaults.get(key, 0)))
+
+    def opt_bool(self, key):
+        d = str(self.defaults.get(key, "")).strip().lower() in ("1", "yes", "true", "on")
+        return self.cfg.getbool(self.name, key, d)
+
+    def alert(self, severity, title, details="", **kw):
+        self.ctx.alerter.alert(self.name, severity, title, details, **kw)
+
+    def once(self, key):
+        """True the first time 'key' is seen in this process."""
+        if key in self._seen:
+            return False
+        if len(self._seen) > 20000:  # someone generating endless keys: don't grow forever
+            self._seen.clear()
+        self._seen.add(key)
+        return True
+
+    def baseline(self, key, current):
+        """
+        Compare 'current' (a dict) with the stored baseline.
+        First time: store it and return None (silent learning).
+        After that: return (added, removed, changed) as lists of keys and
+        store the new snapshot.
+        """
+        k = "%s.%s" % (self.name, key)
+        if not self.state.has(k):
+            self.state.set(k, current)
+            log("%s: baseline learned (%d items)" % (self.name, len(current)))
+            return None
+        old = self.state.get(k, {})
+        added = sorted(set(current) - set(old))
+        removed = sorted(set(old) - set(current))
+        changed = sorted(x for x in set(current) & set(old) if current[x] != old[x])
+        if added or removed or changed:
+            self.state.set(k, current)
+        return added, removed, changed
+
+    def grow(self, key, items):
+        """
+        Grow-only baseline (ports, executables...). Returns the new items;
+        None the first time. Avoids alerting every time something we already
+        know comes and goes.
+        """
+        k = "%s.%s" % (self.name, key)
+        items = set(items)
+        if not self.state.has(k):
+            self.state.set(k, sorted(items))
+            self.state.set(k + ".since", int(time.time()))
+            log("%s: baseline learned (%d items)" % (self.name, len(items)))
+            return None
+        old = set(self.state.get(k, []))
+        new = sorted(items - old)
+        if new:
+            self.state.set(k, sorted(old | items))
+            # During the first learn_hours, new items are learned silently:
+            # on day one legit binaries and ports show up that are only used
+            # now and then (firmware cron jobs, on-demand kernel modules...).
+            learn = self.opt_int("learn_hours") * 3600
+            if learn and time.time() - self.state.get(k + ".since", 0) < learn:
+                log("%s: learning %s" % (self.name, ", ".join(new)[:300]))
+                return []
+        return new
+
+    def run(self):
+        raise NotImplementedError
+
+    def close(self):
+        """Called when the daemon stops (child processes, etc.)."""
+
+
+def all_checks():
+    """Check classes, in the order they run."""
+    from . import arp, tmpfs, integrity, ioc, procs, net, firewall, vpn, logs, system
+    return [
+        ioc.IocCheck, procs.ProcsCheck, tmpfs.TmpfsCheck,
+        integrity.RomCheck, integrity.FilesCheck, integrity.UsersCheck,
+        integrity.UciCheck, integrity.OverlayCheck,
+        net.ListenCheck, net.ConntrackCheck, firewall.FirewallCheck,
+        vpn.WireguardCheck, vpn.OpenvpnCheck, logs.LogsCheck,
+        arp.ArpCheck, system.SystemCheck,
+    ]
+
+
+__all__ = ["Check", "all_checks", "clean_line"]

@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# procd init script for openwrtmonitord.
+# Copyright (C) 2026 Jorge Louzao Penalva. License: GNU AGPL v3.
+
+USE_PROCD=1
+START=99
+STOP=05
+
+CONF=/etc/openwrtmonitor.conf
+
+start_service() {
+	procd_open_instance
+	# The script is started directly (shebang), not as "python3 script":
+	# procd tags the log with the executable name, so this way it shows up
+	# as openwrtmonitord[pid] instead of python3[pid].
+	procd_set_param command /usr/bin/openwrtmonitord -c "$CONF"
+	# stdout/stderr to syslog: logread -e openwrtmonitord
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	# Time to send the "monitor stopped" email before procd sends KILL
+	procd_set_param term_timeout 30
+	# Respawn if it dies: threshold 3600 s, wait 10 s, 5 retries
+	procd_set_param respawn 3600 10 5
+	procd_set_param file "$CONF"
+	procd_close_instance
+}
