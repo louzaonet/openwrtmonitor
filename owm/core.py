@@ -37,7 +37,7 @@ import threading
 import time
 from email.message import EmailMessage
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 # Set on SIGTERM/SIGINT. Long loops check it so they can exit quickly.
 stop = threading.Event()
@@ -284,6 +284,17 @@ class HashCache:
         return val
 
 
+def absolute_link(path, entry):
+    """
+    A link fingerprint with its target made absolute, as seen from 'path'.
+    The firmware ships /bin/login -> busybox and opkg rewrites it as
+    /bin/login -> /bin/busybox: the same link, written another way.
+    """
+    if entry and entry.startswith("l:"):
+        return "l:" + os.path.normpath(os.path.join(os.path.dirname(path), entry[2:]))
+    return entry
+
+
 class Tools:
     """
     Decides which binary to run for a command.
@@ -319,7 +330,8 @@ class Tools:
         """None if the tool is as shipped or can't be compared; otherwise, what's wrong."""
         if self.rom and os.path.lexists(self.rom + path):
             for hop in self._links(path, self.rom):
-                ref, live = self._hash.entry(self.rom + hop), self._hash.entry(hop)
+                ref = absolute_link(hop, self._hash.entry(self.rom + hop))
+                live = absolute_link(hop, self._hash.entry(hop))
                 if ref is not None and ref != live:
                     return "%s differs from %s%s" % (hop, self.rom, hop)
         return None

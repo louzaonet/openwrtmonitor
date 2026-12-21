@@ -157,7 +157,9 @@ If the mail server stops answering, the monitor backs off (30 s, then doubling u
 openwrtmonitord --scan
 ```
 
-Does one pass and shows what it would alert on, without saving anything or sending mail. Mostly useful for `/tmp`: a legitimate hidden file goes in `allow` in `[tmpfs]`, a legitimate script or program in `allow_exec`. The only hidden thing in `/tmp` on my freshly reset Brume 3 is `.uci`, which is already allowed.
+Does one pass and shows what it would alert on, without saving anything or sending mail. Mostly useful for `/tmp`: a legitimate hidden file goes in `allow` in `[tmpfs]`, a legitimate script or program in `allow_exec`. Add the type in front (`executable:/tmp/x.json`, `fifo:/tmp/y`) to allow just that at that path. What firmware 4.9.2 leaves in `/tmp` on my Brume 3 is already allowed.
+
+The first run also lists the firmware files that had already changed, with a diff of the scripts. Read that one: from then on they count as normal.
 
 Every allowlist is a place to hide in, so keep them narrow. Allowing a folder in `allow` doesn't allow programs inside it.
 

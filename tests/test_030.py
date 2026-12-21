@@ -410,6 +410,54 @@ class TestOverlay(unittest.TestCase):
         self.assertIn("/usr/bin/tool", self.c.alerter.alerts[0][3])
 
 
+    def test_first_run_skips_the_normal_and_shows_the_diff(self):
+        # Seen on a real GL-MT5000 with 4.9.2.
+        rom = self.up + "-rom"
+        write(rom + "/etc/init.d/dnsmasq", "start\n")
+        write(self.up + "/etc/init.d/dnsmasq", "start\nevil\n")
+        for r, target in ((rom, "busybox"), (self.up, "/bin/busybox")):
+            os.makedirs(r + "/bin", exist_ok=True)
+            os.symlink(target, r + "/bin/login")
+        write(rom + "/etc/uci-defaults/99-dns", "x")
+        cur = {"/etc/init.d/dnsmasq": "f:new", "/bin/login": "l:/bin/busybox", "/etc/uci-defaults/99-dns": "w"}
+        self.chk.report_changed(cur)
+        body = self.c.alerter.alerts[0][3]
+        self.assertIn("1 firmware files", titles(self.c)[0])
+        self.assertIn("+evil", body)
+        self.assertNotIn("/bin/login", body)
+        self.assertIn("1 first-boot scripts", body)
+
+
+class TestFirmwareNoise(unittest.TestCase):
+    def test_allowed_only_as_what_it_is(self):
+        ok = tmpfs.TmpfsCheck.defaults["allow_firmware"].split()
+        conf = "/tmp/run/modem/operator-config.json"
+        self.assertTrue(tmpfs.allowed_as(conf, "executable", ok))
+        for kind in ("elf", "script", "lua"):
+            self.assertFalse(tmpfs.allowed_as(conf, kind, ok))
+        self.assertTrue(tmpfs.allowed_as("/tmp/gl_nas/pipe_disk_remove", "fifo", ok))
+        self.assertFalse(tmpfs.allowed_as("/tmp/f", "fifo", ok))
+        self.assertFalse(tmpfs.allowed_as("/tmp/run/vpn_tmp_dir/vpn_hotplug.ipt", "elf", ok))
+        # No type: any program or script, as before, but never a FIFO.
+        self.assertTrue(tmpfs.allowed_as("/tmp/x", "elf", ["/tmp/x"]))
+        self.assertFalse(tmpfs.allowed_as("/tmp/x", "fifo", ["/tmp/x"]))
+
+    def test_same_link_written_another_way(self):
+        d = tempfile.mkdtemp()
+        rom, live = d + "/rom", d + "/live"
+        for r, target in ((rom, "busybox"), (live, "/bin/busybox")):
+            os.makedirs(r + "/bin")
+            os.symlink(target, r + "/bin/login")
+        c = Ctx("[rom]\nrom_dir = %s\nroot = %s\nmust_match = /bin/login\n" % (rom, live))
+        chk = integrity.RomCheck(c)
+        chk.run()
+        self.assertEqual(titles(c), [])
+        os.unlink(live + "/bin/login")
+        os.symlink("/usr/lib/evil", live + "/bin/login")
+        chk.run()
+        self.assertEqual(len(titles(c)), 1)
+
+
 class TestFiles(unittest.TestCase):
     def test_upgrade_does_not_flood(self):
         d = tempfile.mkdtemp()

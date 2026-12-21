@@ -9,7 +9,9 @@ FIFO /tmp/f; the older backdoor dropped its second stage in /tmp/ujaild.
 
 Two allowlists: 'allow' is for hidden files and folders, 'allow_exec' for
 programs and scripts. They're separate so that allowing a folder with data
-doesn't turn it into a place to hide a binary.
+doesn't turn it into a place to hide a binary. An entry in allow_exec can be
+limited to one type, as in executable:/tmp/x.json: if a real program or a
+script turns up at that path, it still alerts.
 
 No baseline: tmpfs is wiped on every boot. Anything not allowlisted alerts,
 once per path for the life of the process (ELF files and scripts also when
@@ -29,6 +31,7 @@ from ..core import clean_line, match_any, read_bytes, sha256_file
 ELF_MAGIC = b"\x7fELF"
 LUA_MAGIC = b"\x1bLua"  # compiled Lua: what the older backdoor's loader is made of
 LUCI_CACHE = "/tmp/luci-modulecache/"  # LuCI keeps compiled Lua here
+RUNNABLE = ("elf", "lua", "script", "executable")
 MAX_REALERTS = 3  # content changes alerted per path
 
 
@@ -55,6 +58,17 @@ def classify(path, st):
     return None
 
 
+def allowed_as(path, kind, entries):
+    """True if an entry covers this path: 'pattern' (programs and scripts) or 'type:pattern'."""
+    for e in entries:
+        want, sep, pattern = e.partition(":")
+        if e.startswith("/") or not sep:
+            want, pattern = "", e
+        if (want == kind or (not want and kind in RUNNABLE)) and match_any(path, [pattern]):
+            return True
+    return False
+
+
 class TmpfsCheck(Check):
     name = "tmpfs"
     desc = "programs, scripts, FIFOs and hidden files in /tmp and /dev"
@@ -65,6 +79,16 @@ class TmpfsCheck(Check):
         # fnmatch patterns; '*' also matches across '/'.
         "allow": "/tmp/.uci /tmp/.uci/*",
         "allow_exec": "",
+        # What GL's own firmware leaves there, by type. Kept apart from
+        # allow_exec so that it also applies with an older configuration file.
+        # 'executable' is a data file that happens to have the x bit.
+        "allow_firmware": "executable:/tmp/run/modem/operator-config.json "
+                          "executable:/tmp/run/modem/apns-full-conf-*.json.gz "
+                          "executable:/tmp/lock/throttle_dnsmasq_reload.lock "
+                          "executable:/tmp/gl_crontabs/crontabs.d/* "  # contents watched by 'files'
+                          "script:/tmp/run/vpn_tmp_dir/vpn_hotplug.ipt "
+                          "fifo:/tmp/gl_nas/pipe_disk_remove fifo:/tmp/gl_nas/pipe_disk_safe_remove "
+                          "fifo:/tmp/gl_nas/pipe_disk_add_remove",
         "max_entries": "20000",
     }
 
@@ -112,7 +136,8 @@ class TmpfsCheck(Check):
                         stack.append(full)
 
     def run(self):
-        allow, allow_exec = self.opt_list("allow"), self.opt_list("allow_exec")
+        allow = self.opt_list("allow")
+        allow_exec = self.opt_list("allow_exec") + self.opt_list("allow_firmware")
         budget = self.opt_int("max_entries")
         for full, st, isdir in self.walk():
             budget -= 1
@@ -131,7 +156,7 @@ class TmpfsCheck(Check):
                     self.alert("high", "Hidden directory in tmpfs: %s" % full, "Path: %s" % clean_line(full))
                 continue
             kind = classify(full, st)
-            if kind in ("elf", "lua", "script", "executable") and match_any(full, allow_exec):
+            if kind and allowed_as(full, kind, allow_exec):
                 continue
             if kind is None and stat.S_ISREG(st.st_mode) and not allowed:
                 if name.startswith("."):

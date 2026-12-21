@@ -25,7 +25,7 @@ import os
 import re
 
 from . import Check
-from ..core import (SECRET_WORD, URL_SECRET_RE, HashCache, clean_line, is_secret, log,
+from ..core import (SECRET_WORD, URL_SECRET_RE, HashCache, absolute_link, clean_line, is_secret, log,
                     match_any, read_bytes, read_text, tools)
 
 TEXT_MAX = 64 << 10  # larger files aren't copied for diffing
@@ -145,7 +145,7 @@ class RomCheck(Check):
         for rel in self.opt_list("must_match"):
             ref, path = rom + rel, self.opt("root") + rel
             want, have = self.cache.entry(ref), self.cache.entry(path)
-            if want is None or want == have:
+            if want is None or absolute_link(rel, want) == absolute_link(rel, have):
                 self._seen = {k for k in self._seen if k[0] != path}
                 continue
             if not self.once((path, have)):
@@ -409,13 +409,39 @@ class OverlayCheck(Check):
         rom = self.opt("rom_dir")
         if not os.path.isdir(rom):
             return
-        diff = []
+        diff, detail, first_boot = [], [], 0
         for p, e in sorted(current.items()):
             ref = self.cache.entry(rom + p)
-            if ref and ref != "d" and ref != e and re.match(r"^/(s?bin|usr|lib|www|etc)/", p):
-                diff.append("%s %s" % ("deleted" if e == "w" else "changed", clean_line(p)))
+            if not ref or ref == "d" or not re.match(r"^/(s?bin|usr|lib|www|etc)/", p):
+                continue
+            if e == "w":
+                # These run once on the first boot and OpenWrt deletes them.
+                if p.startswith("/etc/uci-defaults/"):
+                    first_boot += 1
+                else:
+                    diff.append("deleted %s" % clean_line(p))
+            elif absolute_link(p, ref) != absolute_link(p, e):
+                links = " (%s, was %s)" % (e, ref) if "l:" in (e[:2], ref[:2]) else ""
+                diff.append("changed %s%s" % (clean_line(p), clean_line(links)))
+                if e.startswith("f:") and ref.startswith("f:") and not p.startswith("/usr/lib/opkg/"):
+                    detail.append(self._diff(rom + p, self.opt("upper") + p, p))
         if diff:
-            self.alert("medium", "%d firmware files had already been changed when the baseline was taken" % len(diff),
+            total = len(diff)
+            if first_boot:
+                diff.append("(and %d first-boot scripts gone from /etc/uci-defaults, which is normal)" % first_boot)
+            self.alert("medium", "%d firmware files had already been changed when the baseline was taken" % total,
                        "From now on these count as normal. Settings and upgraded packages show up here too, "
                        "but a program or a start-up script you haven't touched shouldn't.\n\n" +
-                       "\n".join(diff[:200]))
+                       "\n".join(diff[:200]) + "\n\n" + "\n".join(x for x in detail if x)[:12000])
+
+    @staticmethod
+    def _diff(ref, path, name):
+        """What changed in a script, so there's no need to log in to find out. Empty if it can't be shown."""
+        try:
+            old, new = (read_bytes(x, TEXT_MAX + 1, follow=False) for x in (ref, path))
+        except OSError:
+            return ""
+        if any(len(x) > TEXT_MAX or not is_text(x) or is_secret(name, x) for x in (old, new)):
+            return ""
+        return unified(redact_text(old.decode("utf-8", "replace")),
+                       redact_text(new.decode("utf-8", "replace")), name)[:3000]
